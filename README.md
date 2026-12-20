@@ -1,228 +1,90 @@
-# Architectural Trade-offs in Small Language Models Under Compute Constraints
+# Training small language models under a fixed budget
 
-This repository contains code and experiments for a systematic empirical study of small language models under strict compute constraints, analyzing how architectural choices and training budget interact to determine performance.
+[Paper](https://arxiv.org/abs/2512.20877) · [Experiment notebook](language_model_architecture_comparison.ipynb) · [Training curves](images/tiny_train_val_loss.png) · [Study sequence](#study-sequence)
 
-**Paper**: [Architectural Trade-offs in Small Language Models Under Compute Constraints](https://arxiv.org/abs/2512.20877)
+Give two models twice as much context. One gets a larger weight matrix. The other reuses its projections and scores four times as many token pairs. Both still get **one answer to learn from**.
 
-**Author**: Shivraj Singh Bhatti (ssbhatti@umass.edu)
+That last detail matters in the [character experiment](datasets/tiny_shakespeare/). Each training example asks for the character immediately after a window.
 
-## Overview
+```text
+     input window       target
+     T O _ B E            ,
+       O _ B E ,          _       next window
 
-This project compares different language model architectures (Linear, MLP, Self-Attention, and Transformer) on character-level and word-level language modeling tasks. Starting from a simple linear next-token predictor, we progressively introduce nonlinearities, self-attention, and multi-layer transformer architectures, evaluating each on:
-
-- **Character-level modeling**: Tiny Shakespeare dataset
-- **Word-level modeling**: Penn Treebank (PTB) and WikiText-2 datasets
-
-Models are compared using test negative log-likelihood (NLL), parameter count, and approximate training FLOPs to characterize accuracy-efficiency trade-offs.
-
-## Key Findings
-
-- **Attention-based models dominate MLPs** in per-FLOP efficiency even at small scale
-- **Increasing depth or context without sufficient optimization** can degrade performance
-- **Modern LLM techniques may not transfer** to small-model regimes (e.g., RoPE positional embeddings underperformed learned embeddings)
-- **Nonlinear models dramatically outperform** the linear baseline
-- **Capacity must match compute**: additional parameters need sufficient optimization steps
-
-## Repository Structure
-
-```
-language_model_architecture_comparison/
-├── language_model_architecture_comparison.ipynb  # Main Jupyter notebook with all experiments
-├── datasets/                                      # Dataset files
-│   ├── tiny_shakespeare/                         # Character-level dataset
-│   ├── ptb/                                      # Penn Treebank (word-level)
-│   └── wikitext-2/                               # WikiText-2 (word-level)
-├── images/                                       # Generated plots and visualizations
-│   ├── tiny_train_val_loss.png                  # Training curves for Tiny Shakespeare
-│   ├── tiny_loss_vs_flops.png                   # Efficiency comparison
-│   ├── ptb_loss.png                              # PTB training dynamics
-│   ├── wikitext2_loss.png                       # WikiText-2 training dynamics
-│   └── ...                                       # Additional hyperparameter sweep plots
-└── README.md                                     # This file
+     T positions  -->  1 loss term
 ```
 
-## Setup
+Here `_` denotes a space. A typical causal language model can train on a shifted target at every position. Changing to that objective changes the amount of supervision per forward pass. It also changes how often the model predicts from a short prefix.
 
-### Prerequisites
+## Where the work goes
 
-- Python 3.7+
-- Jupyter Notebook
-- CUDA-capable GPU (optional, but recommended for faster training)
+Hold embedding width d, hidden width h and vocabulary size V fixed. Double context length T.
 
-### Installation
+| Model in the notebook | Operation | What changes |
+|---|---|---|
+| Linear | Flatten T embeddings and predict a character | The classifier weight has T × d × V entries. |
+| MLP | Project the same flattened window to h units | The first weight matrix doubles in size. |
+| Single attention block | Reuse query, key and value projections across positions | The dense attention score matrix grows from T² to 4T² per head. |
+| Stacked Transformer | Repeat attention and feed-forward layers | Each layer pays the sequence cost. The final classifier reads one position. |
 
-1. Clone this repository:
-```bash
-git clone https://github.com/shivraj-S-bhatti/language_model_architecture_comparison.git
-cd language_model_architecture_comparison
+The learned position table also grows with T. Four times the score entries does **not** imply four times the elapsed time. Projection, feed-forward and output costs scale differently.
+
+### A check you can run before training
+
+From the repository root, run this in Python 3. It reads the original character configuration without executing notebook cells.
+
+```python
+import ast, json
+from pathlib import Path
+
+book = json.loads(Path("language_model_architecture_comparison.ipynb").read_text())
+cell = next("".join(c["source"]) for c in book["cells"]
+            if '"linear_epochs":' in "".join(c["source"]))
+cfg = next(ast.literal_eval(n.value) for n in ast.parse(cell).body
+           if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "CONFIG")
+print("context   first MLP weights   score entries/head   targets/window")
+for t in (cfg["block_size"], 2 * cfg["block_size"]):
+    print(f'{t:7} {t * cfg["n_embed"] * cfg["mlp_hidden"]:19,} {t*t:20,} {1:16}')
 ```
 
-2. Install required dependencies:
-```bash
-pip install torch numpy matplotlib jupyter
+## Reading the original comparison
+
+The [2025 study](https://arxiv.org/abs/2512.20877) compared four character predictors on Tiny Shakespeare. The notebook also contains word-level Transformer runs on [Penn Treebank](datasets/ptb/) and [WikiText-2](datasets/wikitext-2/).
+
+Three things I would change in a replication.
+
+1. **Count scored targets.** The character baselines use different epoch counts. Sampling windows with replacement also means that positions processed, unique characters seen and targets scored are different quantities.
+2. **Account for weight reuse.** The notebook estimates work with `2 × parameters × input positions`. The flattened MLP uses its first matrix once per window. Transformer projections reuse weights at each position. The proxy also omits attention score products. I would report operator counts and measured time separately.
+3. **Reserve a fresh evaluation split.** The sweeps report test loss for multiple configurations. Choose architecture and optimizer settings on validation data, lock them, then score on untouched text. Keep character and word losses on separate axes.
+
+## Study sequence
+
+| Session | Comparison | What to record |
+|---|---|---|
+| 1 · Supervision | Final token vs. all positions in the same causal Transformer | Targets per second, loss on the same final positions |
+| 2 · Architecture | Flattened MLP vs. attention with matched target positions | Validation NLL at equal target count and equal elapsed time |
+| 3 · Optimization | AdamW vs. Muon on eligible matrix weights | Same search allowance, paired seeds, time to a fixed loss including optimizer overhead |
+| 4 · Position | Learned positions vs. rotary embeddings | In-range loss by position, then a separate extrapolation test with an explicit extension rule for the learned table |
+
+Sessions 1–4 are proposed controls. The historical notebook uses Adam. For the timing study, use the same device, precision and input order, warm up first, synchronize accelerator work and report the cost of tuning.
+
+[Stanford CS336, resource accounting](https://cs336.stanford.edu/lectures/?trace=lecture_02_recording) · [Compute allocation](https://arxiv.org/abs/2203.15556) · [Paired data, time and tuning budgets](https://arxiv.org/abs/2610.21555)
+
+<details>
+<summary>Running the historical notebook locally</summary>
+
+Use a clean environment with Python 3.11+.
+
+```sh
+python -m pip install torch numpy matplotlib jupyter
+python -m jupyter notebook language_model_architecture_comparison.ipynb
 ```
 
-Or using conda:
-```bash
-conda install pytorch numpy matplotlib jupyter -c pytorch
-```
+- Launch from this directory. Change both Kaggle `BASE_DIR` assignments to `"datasets"`. The repository already includes the text splits.
+- For the character models, run the first section through the training curves. Start with an empty checkpoint directory for each configuration. Checkpoint names alone do not encode the settings.
+- The word-level section replaces `CONFIG` and several class names. Skip the first duplicate PTB training cell immediately before the definition of `prepare_dataset_splits`. Use the PTB cell after the definition.
+- Check the character loader length and configuration keys before running the rotary comparison. The final illustrative plot uses literal values. Use the logged run metrics for any new comparison.
 
-## Usage
+[Original instructions and figures](https://github.com/shivraj-S-bhatti/language_model_architecture_comparison/blob/d5ee15a3f0d80063770038405f3621a5a03948bb/README.md)
 
-### Running Experiments
-
-1. Open the Jupyter notebook:
-```bash
-jupyter notebook language_model_architecture_comparison.ipynb
-```
-
-2. The notebook is organized into sections:
-   - **Data Loading**: Loads and tokenizes Tiny Shakespeare dataset
-   - **Model Definitions**: Implements Linear, MLP, Self-Attention, and Transformer architectures
-   - **Training**: Trains each model with appropriate hyperparameters
-   - **Hyperparameter Sweeps**: Explores context length, hidden dimensions, attention heads, and layer depth
-   - **Evaluation**: Computes test NLL, parameter counts, and approximate FLOPs
-   - **Visualization**: Generates plots comparing models
-
-3. Update the dataset path if needed:
-   - The notebook uses `BASE_DIR = "/kaggle/input/dataset-hw6/datasets"` by default
-   - For local use, update this to point to the `datasets/` folder in this repository
-
-### Model Architectures
-
-The repository implements four progressively complex architectures:
-
-<div align="center">
-  <img src="images/model_architectures.png" alt="Model Architecture Comparison" width="90%"/>
-  <p><em>LeNet-style architecture diagrams showing the four model designs</em></p>
-</div>
-
-1. **Linear Model**: Multinomial logistic regression over concatenated embeddings
-2. **MLP**: Two hidden layers with ReLU activations and dropout
-3. **Self-Attention**: Single transformer block with causal multi-head attention
-4. **Transformer**: Multi-layer transformer with 3 layers (configurable)
-
-### Hyperparameter Sweeps
-
-The notebook includes hyperparameter sweeps for:
-- **Linear**: Context length `{32, 64, 128}`
-- **MLP**: Hidden dimension `{128, 256, 512}`
-- **Self-Attention**: Number of heads `{1, 2, 4}`
-- **Transformer**: Number of layers `{2, 3, 4}`
-
-## Datasets
-
-### Tiny Shakespeare
-- **Type**: Character-level language modeling
-- **Size**: ~1 MB of text
-- **Splits**: Train/validation/test provided
-- **Tokenization**: Character-level vocabulary
-
-### Penn Treebank (PTB)
-- **Type**: Word-level language modeling
-- **Vocabulary**: 9,999 tokens (training split only)
-- **Context**: 64 words
-
-### WikiText-2
-- **Type**: Word-level language modeling
-- **Vocabulary**: 33,277 tokens (training split only)
-- **Context**: 64 words
-
-## Results
-
-### Training Curves
-
-#### Tiny Shakespeare - All Architectures
-![Training and Validation Loss](images/tiny_train_val_loss.png)
-
-#### Word-Level Models
-<div align="center">
-  <img src="images/ptb_loss.png" alt="PTB Training Dynamics" width="60%"/>
-  <p><em>PTB Training and Validation Loss</em></p>
-</div>
-
-<div align="center">
-  <img src="images/wikitext2_loss.png" alt="WikiText-2 Training Dynamics" width="60%"/>
-  <p><em>WikiText-2 Training and Validation Loss</em></p>
-</div>
-
-### Efficiency Comparisons
-
-#### Character-Level (Tiny Shakespeare)
-<div align="center">
-  <img src="images/tiny_loss_vs_flops.png" alt="Test NLL vs Training FLOPs" width="60%"/>
-</div>
-
-#### Word-Level Models
-<div align="center">
-  <img src="images/wordlevel_loss_vs_flops.png" alt="Word-Level Test NLL vs Training FLOPs" width="60%"/>
-</div>
-
-### Hyperparameter Sweeps
-
-#### Linear Model: Context Length
-<div align="center">
-  <img src="images/linear_ctx_vs_loss.png" alt="Linear Model Context Length Sweep" width="60%"/>
-</div>
-
-#### MLP: Hidden Dimension
-<div align="center">
-  <img src="images/mlp_hidden_vs_loss.png" alt="MLP Hidden Dimension Sweep" width="60%"/>
-</div>
-
-#### Self-Attention: Number of Heads
-<div align="center">
-  <img src="images/attn_heads_vs_loss.png" alt="Self-Attention Heads Sweep" width="60%"/>
-</div>
-
-#### Transformer: Number of Layers
-<div align="center">
-  <img src="images/trans_layers_vs_loss.png" alt="Transformer Layers Sweep" width="60%"/>
-</div>
-
-### RoPE Positional Encoding Comparison
-
-#### Training Dynamics
-<div align="center">
-  <img src="images/tiny_learned_vs_rope_loss.png" alt="Learned vs RoPE Loss" width="60%"/>
-</div>
-
-#### Efficiency Comparison
-<div align="center">
-  <img src="images/tiny_learned_vs_rope_flops.png" alt="Learned vs RoPE FLOPs" width="60%"/>
-</div>
-
-### Key Results Summary
-
-| Model | Parameters | Test NLL (Tiny Shakespeare) |
-|-------|-----------|----------------------------|
-| Linear | 1,073,345 | 3.05 |
-| MLP | 4,285,377 | 2.32 |
-| Self-Attention | 231,617 | 2.13 |
-| Transformer | 430,785 | 2.01 |
-
-Attention-based models achieve better performance with fewer parameters and lower compute requirements.
-
-## Citation
-
-If you use this code or findings in your research, please cite:
-
-```bibtex
-@article{bhatti2024architectural,
-  title={Architectural Trade-offs in Small Language Models Under Compute Constraints},
-  author={Bhatti, Shivraj Singh},
-  year={2025},
-  url={https://github.com/shivraj-S-bhatti/language_model_architecture_comparison}
-}
-```
-
-## License
-
-This project is provided as-is for research and educational purposes.
-
-## Contact
-
-For questions or issues, please contact:
-- **Email**: ssbhatti@umass.edu
-- **GitHub**: [@shivraj-S-bhatti](https://github.com/shivraj-S-bhatti)
-
+</details>
